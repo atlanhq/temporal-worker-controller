@@ -131,9 +131,7 @@ func (r *TemporalWorkerDeploymentReconciler) generatePlan(
 	plannerConfig := &planner.Config{
 		RolloutStrategy:    rolloutStrategy,
 		ExpectedGateQueues: planner.ExpectedGateQueues(&w.Spec),
-		HoldPromotion: r.promotionHeld(w) ||
-			(w.Status.CurrentVersion != nil && w.Status.CurrentVersion.BuildID != targetBuildID &&
-				startedAtZeroWithoutWorkers(k8sState.Deployments[targetBuildID])),
+		HoldPromotion:      r.holdPromotion(w, k8sState.Deployments[targetBuildID]),
 	}
 
 	// Fetch all WorkerResourceTemplates that reference this TWD so that the planner
@@ -253,6 +251,21 @@ func startAtZero(d *appsv1.Deployment) {
 // startedAtZeroWithoutWorkers reports whether d was created at zero by the controller's registration
 // and has no worker available. Without the registration hold (the TWD stopped opting in mid-release)
 // such a target must not be promoted until a worker of it runs, as one would without the controller.
+// holdPromotion reports whether the planner must not promote twd's target: registration holds it, or
+// its base Deployment was started at zero and has no worker yet. The second does not depend on the
+// registration state, which lives in memory: a base pool started at zero never proves its build, with
+// or without a Current version, so only a worker of the build (the canary's) can lift it.
+func (r *TemporalWorkerDeploymentReconciler) holdPromotion(
+	twd *temporaliov1alpha1.TemporalWorkerDeployment,
+	targetBase *appsv1.Deployment,
+) bool {
+	if r.promotionHeld(twd) {
+		return true
+	}
+	cv := twd.Status.CurrentVersion
+	return (cv == nil || cv.BuildID != k8s.ComputeBuildID(twd)) && startedAtZeroWithoutWorkers(targetBase)
+}
+
 func startedAtZeroWithoutWorkers(d *appsv1.Deployment) bool {
 	return d != nil && d.Annotations[StartedAtZeroAnnotation] == "true" && d.Status.AvailableReplicas == 0
 }

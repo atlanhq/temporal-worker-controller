@@ -460,3 +460,55 @@ func TestRenameRegistration_CurrentQueuesLooksUpADroppedSibling(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, e.pairsOf("a", "b"), got)
 }
+
+// startedAtZeroBase is a target base Deployment the controller created at zero, with availableReplicas
+// workers up.
+func startedAtZeroBase(available int32) *appsv1.Deployment {
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "b-b2", Namespace: "ns",
+		Annotations: map[string]string{StartedAtZeroAnnotation: "true"}}}
+	d.Status.AvailableReplicas = available
+	return d
+}
+
+// A base pool started at zero on the rename path stays held even when the in-memory registration
+// state stops holding it, so a build whose canary never started is not promoted for the shared name.
+func TestRenameRegistration_StartedAtZeroBaseHoldsWithoutRegistrationState(t *testing.T) {
+	t.Run("the TWD opts out mid-release", func(t *testing.T) {
+		e := renameFixture(t, "a", "b", "c")
+		e.f.workerBuild = "" // the canary's worker never polls
+		e.register(t)
+		b := e.twd("b")
+		require.True(t, e.r.registration.registers(b.UID, "b2", ""), "b's base starts at zero")
+
+		delete(b.Annotations, RegistrationAnnotation)
+		require.False(t, e.r.promotionHeld(b), "registration no longer holds b")
+		assert.True(t, e.r.holdPromotion(b, startedAtZeroBase(0)))
+	})
+	t.Run("a restart empties the caches and one lookup fails", func(t *testing.T) {
+		e := renameFixture(t, "a", "b", "c")
+		e.f.workerBuild = ""
+		e.register(t)
+		b := e.twd("b")
+
+		e.r.renames = renameCache{}
+		e.r.registration = registrationCache{}
+		e.f.setCurrentError("ns/c", errors.New("unavailable"))
+		e.r.registerTargetVersion(context.Background(), logr.Discard(), b)
+		require.False(t, e.r.promotionHeld(b), "registration no longer applies to b")
+		assert.True(t, e.r.holdPromotion(b, startedAtZeroBase(0)))
+	})
+	t.Run("a worker of the base pool lifts the hold", func(t *testing.T) {
+		e := renameFixture(t, "a", "b")
+		b := e.twd("b")
+		delete(b.Annotations, RegistrationAnnotation)
+		assert.False(t, e.r.holdPromotion(b, startedAtZeroBase(1)))
+	})
+	t.Run("a target that is already Current is not held", func(t *testing.T) {
+		e := renameFixture(t, "a", "b")
+		b := e.twd("b")
+		delete(b.Annotations, RegistrationAnnotation)
+		b.Status.CurrentVersion = &temporaliov1alpha1.CurrentWorkerDeploymentVersion{
+			BaseWorkerDeploymentVersion: temporaliov1alpha1.BaseWorkerDeploymentVersion{BuildID: "b2"}}
+		assert.False(t, e.r.holdPromotion(b, startedAtZeroBase(0)))
+	})
+}
