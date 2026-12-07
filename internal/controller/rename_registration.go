@@ -326,8 +326,12 @@ func (r *TemporalWorkerDeploymentReconciler) currentQueues(
 	var out []versionQueue
 	for _, t := range append([]*temporaliov1alpha1.TemporalWorkerDeployment{twd}, siblings...) {
 		// A TWD with no previous-name version adds no queues here; its queues then count as new
-		// pools, whose own workers register them.
-		src, _ := r.renameSourceFor(ctx, l, t, target)
+		// pools, whose own workers register them. A lookup that fails is an error, not "no
+		// version": skipping it would drop that TWD's queue types from what the target must hold.
+		src, err := r.renameSourceFor(ctx, l, t, target)
+		if err != nil {
+			return nil, err
+		}
 		if src == nil {
 			continue
 		}

@@ -468,6 +468,22 @@ func TestRenameRegistration_CurrentQueuesLooksUpADroppedSibling(t *testing.T) {
 	assert.ElementsMatch(t, e.pairsOf("a", "b"), got)
 }
 
+// A dropped sibling whose lookup then fails makes the queue read fail, rather than shrinking the set of
+// queues and types the target must hold.
+func TestRenameRegistration_CurrentQueuesFailsOnASiblingLookupError(t *testing.T) {
+	e := renameFixture(t, "a", "b")
+	e.register(t)
+	a := e.twd("a")
+	require.True(t, e.r.registrationAppliesTo(a))
+
+	e.r.renames.forget(e.twd("b").UID)
+	e.f.setCurrentError("ns/b", errors.New("unavailable"))
+	got, err := e.r.currentQueues(context.Background(), logr.Discard(), a, e.r.describeVersionQueues)
+
+	require.Error(t, err)
+	assert.Nil(t, got)
+}
+
 // startedAtZeroBase is a target base Deployment the controller created at zero, with availableReplicas
 // workers up.
 func startedAtZeroBase(available int32) *appsv1.Deployment {
