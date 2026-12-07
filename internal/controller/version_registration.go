@@ -147,8 +147,12 @@ func (c *registrationCache) registers(twd types.UID, buildID, variant string) bo
 // promotionHeld reports whether twd's planner must not promote its target yet. It fails closed: an
 // opted-in TWD whose target still has to register is held until a registration pass for that build
 // has succeeded and cleared the hold, so a Temporal error or a controller restart never lets the
-// version through unchecked.
+// version through unchecked. A rename candidate whose source lookup failed is held until a lookup
+// succeeds or the registration grace passes.
 func (r *TemporalWorkerDeploymentReconciler) promotionHeld(twd *temporaliov1alpha1.TemporalWorkerDeployment) bool {
+	if r.renameLookupPending(twd) {
+		return true
+	}
 	if !r.registrationAppliesTo(twd) {
 		return false
 	}

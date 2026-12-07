@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	temporaliov1alpha1 "github.com/temporalio/temporal-worker-controller/api/v1alpha1"
@@ -36,6 +37,10 @@ type renameEntry struct {
 	targetBuild string
 	src         *renameSource
 	applies     bool
+	// lookupFailed is set while a source lookup for this build ended in an error and no decision has
+	// been made since; failedSince is when the first of those errors happened.
+	lookupFailed bool
+	failedSince  time.Time
 }
 
 // renameCache holds each TWD's rename source and decision. Sources are cached only when found, so a
@@ -90,11 +95,36 @@ func (c *renameCache) source(twd types.UID, buildID string) *renameSource {
 	return nil
 }
 
+// setLookupFailed records whether a source lookup for twd's buildID ended in an error, keeping any
+// source and decision already recorded for that build.
+func (c *renameCache) setLookupFailed(twd types.UID, buildID string, failed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[types.UID]renameEntry{}
+	}
+	e := c.entries[twd]
+	if e.targetBuild != buildID {
+		e = renameEntry{targetBuild: buildID}
+	}
+	if failed && !e.lookupFailed {
+		e.failedSince = time.Now()
+	}
+	if !failed {
+		e.failedSince = time.Time{}
+	}
+	e.lookupFailed = failed
+	c.entries[twd] = e
+}
+
 // renameCandidate reports whether twd opts in and its target has no Current version on this worker
-// deployment to take queues from, but still has to register before it can be promoted.
+// deployment to take queues from, but still has to register before it can be promoted. A rollout gate
+// opts out: it pins test workflows to the target before promotion, which synthetic registration does
+// not account for.
 func renameCandidate(twd *temporaliov1alpha1.TemporalWorkerDeployment) bool {
 	st := &twd.Status
-	if !registrationEnabled(twd) || st.TargetVersion.BuildID == "" || st.CurrentVersion != nil {
+	if !registrationEnabled(twd) || st.TargetVersion.BuildID == "" || st.CurrentVersion != nil ||
+		twd.Spec.RolloutStrategy.Gate != nil {
 		return false
 	}
 	switch st.TargetVersion.Status {
@@ -117,9 +147,23 @@ func (r *TemporalWorkerDeploymentReconciler) renameApplies(twd *temporaliov1alph
 	return ok && e.applies && e.targetBuild == twd.Status.TargetVersion.BuildID
 }
 
+// renameLookupPending reports whether twd is a rename candidate whose source lookups have failed for
+// less than the registration grace with no decision since. Every pool keeps its warm worker meanwhile,
+// so after the grace a working build has polled for real and the planner's own checks apply. It
+// makes no calls.
+func (r *TemporalWorkerDeploymentReconciler) renameLookupPending(twd *temporaliov1alpha1.TemporalWorkerDeployment) bool {
+	if !renameCandidate(twd) {
+		return false
+	}
+	e, ok := r.renames.get(twd.UID)
+	return ok && e.targetBuild == twd.Status.TargetVersion.BuildID && e.lookupFailed && !e.applies &&
+		time.Since(e.failedSince) < registrationGrace
+}
+
 // resolveRename decides whether twd's target registers from previous-name versions. Once true for a
 // build it stays true: a decision that flipped mid-release would bring every pool's floor back and
-// drop the hold.
+// drop the hold. A lookup that fails is recorded, so promotion stays held until a lookup succeeds or
+// the registration grace passes.
 func (r *TemporalWorkerDeploymentReconciler) resolveRename(
 	ctx context.Context,
 	l logr.Logger,
@@ -132,45 +176,64 @@ func (r *TemporalWorkerDeploymentReconciler) resolveRename(
 	if r.renameApplies(twd) {
 		return
 	}
-	src := r.renameSourceFor(ctx, l, twd, target)
+	src, err := r.renameSourceFor(ctx, l, twd, target)
+	if err != nil {
+		r.renames.setLookupFailed(twd.UID, target, true)
+		return
+	}
 	if src == nil {
+		r.renames.setLookupFailed(twd.UID, target, false)
+		return
+	}
+	if src.buildID == target {
+		l.Info("the target build is the build that ran under the previous name; not registering from previous names")
+		r.renames.setLookupFailed(twd.UID, target, false)
 		return
 	}
 	siblings, err := r.sameBuildSiblings(ctx, twd, target)
 	if err != nil {
 		l.Info("could not list the TWDs on this worker deployment; not registering from previous names", "error", err.Error())
+		r.renames.setLookupFailed(twd.UID, target, true)
 		return
 	}
 	for _, s := range siblings {
-		if r.renameSourceFor(ctx, l, s, target) == nil {
+		sib, err := r.renameSourceFor(ctx, l, s, target)
+		if err != nil {
+			r.renames.setLookupFailed(twd.UID, target, true)
+			return
+		}
+		if sib == nil {
 			l.Info("a TWD on this worker deployment has no previous-name version; not registering from previous names",
 				"sibling", s.Name)
+			r.renames.setLookupFailed(twd.UID, target, false)
 			return
 		}
 	}
 	r.renames.put(twd.UID, renameEntry{targetBuild: target, src: src, applies: true})
 }
 
-// renameSourceFor returns t's cached source for build, or looks it up and caches it when found.
+// renameSourceFor returns t's cached source for build, or looks it up and caches it when found. It
+// returns a nil source and nil error when t has no previous-name version, and an error when the
+// lookup could not be completed.
 func (r *TemporalWorkerDeploymentReconciler) renameSourceFor(
 	ctx context.Context,
 	l logr.Logger,
 	t *temporaliov1alpha1.TemporalWorkerDeployment,
 	build string,
-) *renameSource {
+) (*renameSource, error) {
 	if src := r.renames.source(t.UID, build); src != nil {
-		return src
+		return src, nil
 	}
 	src, err := r.findRenameSource(ctx, t)
 	if err != nil {
 		l.Info("could not read the previous worker deployment version", "twd", t.Name, "error", err.Error())
-		return nil
+		return nil, err
 	}
 	if src == nil {
-		return nil
+		return nil, nil
 	}
 	r.renames.setSource(t.UID, build, src)
-	return src
+	return src, nil
 }
 
 // findRenameSource returns the version t's workers last ran under a previous worker deployment name:
@@ -216,7 +279,7 @@ func (r *TemporalWorkerDeploymentReconciler) findRenameSource(
 }
 
 // describeCurrentBuildFromTemporal returns the Current build of a worker deployment, or "" when it has
-// none.
+// none or no record exists.
 func (r *TemporalWorkerDeploymentReconciler) describeCurrentBuildFromTemporal(
 	ctx context.Context,
 	twd *temporaliov1alpha1.TemporalWorkerDeployment,
@@ -233,6 +296,9 @@ func (r *TemporalWorkerDeploymentReconciler) describeCurrentBuildFromTemporal(
 		Namespace:      twd.Spec.WorkerOptions.TemporalNamespace,
 		DeploymentName: wdn,
 	})
+	if isNotFound(err) {
+		return "", nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("unable to describe worker deployment %s: %w", wdn, err)
 	}
@@ -261,11 +327,14 @@ func (r *TemporalWorkerDeploymentReconciler) currentQueues(
 	for _, t := range append([]*temporaliov1alpha1.TemporalWorkerDeployment{twd}, siblings...) {
 		// A TWD with no previous-name version adds no queues here; its queues then count as new
 		// pools, whose own workers register them.
-		src := r.renameSourceFor(ctx, l, t, target)
+		src, _ := r.renameSourceFor(ctx, l, t, target)
 		if src == nil {
 			continue
 		}
 		held, err := describe(ctx, t, src.name, src.buildID)
+		if isNotFound(err) {
+			continue // the previous version is gone, so it holds no queues
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	temporaliov1alpha1 "github.com/temporalio/temporal-worker-controller/api/v1alpha1"
 	"github.com/temporalio/temporal-worker-controller/internal/k8s"
+	"go.temporal.io/api/serviceerror"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -223,7 +224,8 @@ func TestRenameRegistration_RegistersEveryPoolButTheCanaryBase(t *testing.T) {
 }
 
 // A TWD whose previous record cannot be read leaves every TWD on the worker deployment without
-// registration, so every pool keeps today's warm worker and promotion is not held.
+// registration, so every pool keeps today's warm worker, and promotion is held until the lookup
+// succeeds.
 func TestRenameRegistration_SiblingWithoutSourceDisablesRegistration(t *testing.T) {
 	t.Run("current build cannot be read", func(t *testing.T) {
 		e := renameFixture(t, "a", "b", "c")
@@ -236,13 +238,18 @@ func TestRenameRegistration_SiblingWithoutSourceDisablesRegistration(t *testing.
 			for _, variant := range []string{"", "od"} {
 				assert.False(t, e.r.registration.registers(twd.UID, "b2", variant), twd.Name)
 			}
-			assert.False(t, e.r.promotionHeld(twd), twd.Name)
+			assert.True(t, e.r.promotionHeld(twd), twd.Name)
 		}
 		assert.Empty(t, e.f.polls)
 	})
 	t.Run("previous record's queues cannot be read", func(t *testing.T) {
 		e := renameFixture(t, "a", "b", "c")
-		delete(e.f.versions, versionKey("ns/b", "b1"))
+		e.r.describeVersionQueues = func(ctx context.Context, twd *temporaliov1alpha1.TemporalWorkerDeployment, wdn, build string) ([]versionQueue, error) {
+			if wdn == "ns/b" {
+				return nil, errors.New("unavailable")
+			}
+			return e.f.describe(ctx, twd, wdn, build)
+		}
 
 		e.register(t)
 
@@ -494,7 +501,8 @@ func TestRenameRegistration_StartedAtZeroBaseHoldsWithoutRegistrationState(t *te
 		e.r.registration = registrationCache{}
 		e.f.setCurrentError("ns/c", errors.New("unavailable"))
 		e.r.registerTargetVersion(context.Background(), logr.Discard(), b)
-		require.False(t, e.r.promotionHeld(b), "registration no longer applies to b")
+		require.False(t, e.r.registrationAppliesTo(b), "registration no longer applies to b")
+		require.True(t, e.r.promotionHeld(b), "the failed lookup holds b")
 		assert.True(t, e.r.holdPromotion(b, startedAtZeroBase(0)))
 	})
 	t.Run("a worker of the base pool lifts the hold", func(t *testing.T) {
@@ -511,4 +519,132 @@ func TestRenameRegistration_StartedAtZeroBaseHoldsWithoutRegistrationState(t *te
 			BaseWorkerDeploymentVersion: temporaliov1alpha1.BaseWorkerDeploymentVersion{BuildID: "b2"}}
 		assert.False(t, e.r.holdPromotion(b, startedAtZeroBase(0)))
 	})
+}
+
+// A rename that keeps the build ID is not a rename: the build already ran under the previous name,
+// so the base controller path handles it.
+func TestRenameRegistration_SameBuildIsNotARename(t *testing.T) {
+	e := renameFixture(t, "a")
+	e.f.current["ns/a"] = "b2"
+	require.NoError(t, e.r.Create(context.Background(),
+		oldDeployment(e.twd("a"), "b2", "ns/a", "", 0, time.Now().Add(-time.Minute))))
+
+	e.register(t)
+
+	assert.False(t, e.r.registrationAppliesTo(e.twd("a")))
+	assert.False(t, e.r.promotionHeld(e.twd("a")))
+	assert.Empty(t, e.f.polls)
+}
+
+// A rollout gate pins test workflows to the target before promotion, so the TWD never registers from
+// previous names.
+func TestRenameRegistration_GateOptsOut(t *testing.T) {
+	e := renameFixture(t, "a")
+	a := e.twd("a")
+	a.Spec.RolloutStrategy.Gate = &temporaliov1alpha1.GateWorkflowConfig{WorkflowType: "gate"}
+
+	e.register(t)
+
+	assert.False(t, renameCandidate(a))
+	assert.False(t, e.r.registrationAppliesTo(a))
+	assert.Empty(t, e.f.polls)
+}
+
+// A source lookup that errors holds the canary after a restart, instead of leaving it free to promote
+// on synthetic registrations; the next successful lookup applies the rename again.
+func TestRenameRegistration_LookupErrorHoldsUntilItClears(t *testing.T) {
+	e := renameFixture(t, "a", "b")
+	e.f.workerBuild = ""
+	e.register(t)
+	a := e.twd("a")
+	require.True(t, e.r.registrationAppliesTo(a))
+
+	e.r.renames = renameCache{}
+	e.r.registration = registrationCache{}
+	e.f.setCurrentError("ns/a", errors.New("unavailable"))
+	e.r.registerTargetVersion(context.Background(), logr.Discard(), a)
+
+	assert.False(t, e.r.registrationAppliesTo(a))
+	assert.True(t, e.r.renameLookupPending(a))
+	assert.True(t, e.r.promotionHeld(a))
+
+	e.f.setCurrentError("ns/a", nil)
+	e.r.registerTargetVersion(context.Background(), logr.Discard(), a)
+
+	assert.True(t, e.r.renameApplies(a))
+	assert.False(t, e.r.renameLookupPending(a))
+	assert.True(t, e.r.promotionHeld(a), "the registration pass holds until the canary's worker polls")
+	assert.NotNil(t, e.r.registration.get(a.UID))
+}
+
+// A lookup that keeps failing holds only for the registration grace: every pool kept its warm worker
+// meanwhile, so the planner's own checks take over.
+func TestRenameRegistration_LookupErrorHoldIsBoundedByTheGrace(t *testing.T) {
+	e := renameFixture(t, "a", "b")
+	a := e.twd("a")
+	e.f.setCurrentError("ns/a", errors.New("unavailable"))
+	e.r.registerTargetVersion(context.Background(), logr.Discard(), a)
+	require.True(t, e.r.promotionHeld(a))
+
+	en, _ := e.r.renames.get(a.UID)
+	en.failedSince = time.Now().Add(-registrationGrace - time.Second)
+	e.r.renames.put(a.UID, en)
+	e.r.registerTargetVersion(context.Background(), logr.Discard(), a)
+
+	assert.False(t, e.r.renameLookupPending(a))
+	assert.False(t, e.r.promotionHeld(a))
+	en, _ = e.r.renames.get(a.UID)
+	assert.True(t, en.lookupFailed, "the failure stays recorded; only the hold expires")
+}
+
+// A record that does not exist is "no previous name", not a failed lookup.
+func TestRenameRegistration_NotFoundRecordIsNoSource(t *testing.T) {
+	e := renameFixture(t, "a")
+	e.f.setCurrentError("ns/a", serviceerror.NewNotFound("worker deployment not found"))
+	e.r.describeCurrentBuild = func(ctx context.Context, twd *temporaliov1alpha1.TemporalWorkerDeployment, wdn string) (string, error) {
+		build, err := e.f.currentBuild(ctx, twd, wdn)
+		if isNotFound(err) {
+			return "", nil
+		}
+		return build, err
+	}
+
+	e.register(t)
+
+	assert.False(t, e.r.promotionHeld(e.twd("a")))
+	assert.False(t, e.r.registrationAppliesTo(e.twd("a")))
+}
+
+// A sibling lookup that errors after twd decided keeps the decision and sets no hold that would block
+// the normal path.
+func TestRenameRegistration_SiblingErrorAfterDecisionKeepsIt(t *testing.T) {
+	e := renameFixture(t, "a", "b")
+	a := e.twd("a")
+	e.r.resolveRename(context.Background(), logr.Discard(), a)
+	require.True(t, e.r.renameApplies(a))
+
+	e.r.renames.forget(e.twd("b").UID)
+	e.f.setCurrentError("ns/b", errors.New("unavailable"))
+	e.r.resolveRename(context.Background(), logr.Discard(), a)
+
+	assert.True(t, e.r.renameApplies(a))
+	assert.False(t, e.r.renameLookupPending(a))
+	en, _ := e.r.renames.get(a.UID)
+	assert.False(t, en.lookupFailed)
+
+	e.r.renames.setLookupFailed(a.UID, "b2", true)
+	assert.False(t, e.r.renameLookupPending(a), "an applied decision is never pending")
+}
+
+// A sibling whose previous version no longer exists adds no queues; the other TWDs' queues remain.
+func TestRenameRegistration_CurrentQueuesSkipsAGoneVersion(t *testing.T) {
+	e := renameFixture(t, "a", "b", "c")
+	e.register(t)
+	a := e.twd("a")
+	delete(e.f.versions, versionKey("ns/b", "b1"))
+
+	got, err := e.r.currentQueues(context.Background(), logr.Discard(), a, e.r.describeVersionQueues)
+
+	require.NoError(t, err)
+	assert.ElementsMatch(t, e.pairsOf("a", "c"), got)
 }
