@@ -138,6 +138,11 @@ type TemporalWorkerDeploymentReconciler struct {
 	// registration holds each opted-in TWD's controller-side registration of its target build (see
 	// registerTargetVersion).
 	registration registrationCache
+	// renames holds each TWD's source and decision for registering a renamed worker deployment's
+	// first version from the versions its TWDs ran under their previous names.
+	renames renameCache
+	// describeCurrentBuild replaces the Temporal describe behind that source when set.
+	describeCurrentBuild func(ctx context.Context, twd *temporaliov1alpha1.TemporalWorkerDeployment, wdn string) (string, error)
 	// describeVersionQueues and pollVersionQueue replace the Temporal calls behind
 	// registerTargetVersion when set.
 	describeVersionQueues func(ctx context.Context, twd *temporaliov1alpha1.TemporalWorkerDeployment, wdn, buildID string) ([]versionQueue, error)
@@ -530,6 +535,7 @@ func (r *TemporalWorkerDeploymentReconciler) teardownChildren(
 ) error {
 	r.queueRouting.forget(workerDeploy.UID)
 	r.registration.forget(workerDeploy.UID)
+	r.renames.forget(workerDeploy.UID)
 	sos, err := r.listOwnedScaledObjects(ctx, workerDeploy)
 	if err != nil {
 		// A cluster with no KEDA installed has no ScaledObject kind registered, so
