@@ -815,3 +815,23 @@ func TestRenameRegistration_RegistersThroughToPromotionWithoutCurrent(t *testing
 			Status: temporaliov1alpha1.VersionStatusCurrent}}
 	assert.False(t, e.r.holdPromotion(b, bases["b"]), "the shared version is Current for b too")
 }
+
+// A sibling that does not opt in decides the rename even while another sibling's lookup fails, so the
+// failed lookup holds no promotion.
+func TestRenameRegistration_SiblingNotOptedInDecidesDespiteALookupError(t *testing.T) {
+	e := renameFixture(t, "a", "b", "c")
+	var stored temporaliov1alpha1.TemporalWorkerDeployment
+	require.NoError(t, e.r.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "c"}, &stored))
+	delete(stored.Annotations, RegistrationAnnotation)
+	require.NoError(t, e.r.Update(context.Background(), &stored))
+	delete(e.twd("c").Annotations, RegistrationAnnotation)
+	e.f.setCurrentError("ns/b", errors.New("unavailable"))
+
+	a := e.twd("a")
+	e.r.registerTargetVersion(context.Background(), logr.Discard(), a)
+
+	assert.False(t, e.r.registrationAppliesTo(a))
+	assert.False(t, e.r.renameLookupPending(a), "c rules the rename out; b's failed lookup does not matter")
+	assert.False(t, e.r.promotionHeld(a))
+	assert.Empty(t, e.f.polls)
+}

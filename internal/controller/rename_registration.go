@@ -163,8 +163,10 @@ func (r *TemporalWorkerDeploymentReconciler) renameLookupPending(twd *temporalio
 // resolveRename decides whether twd's target registers from previous-name versions: it does when
 // every same-build TWD on the worker deployment opts in, has no rollout gate and has a previous-name
 // version. Once true for a build it stays true, also when a TWD joins the worker deployment later: a
-// decision that flipped mid-release would bring every pool's floor back and drop the hold. A lookup that fails is recorded, so promotion stays held until a lookup succeeds or
-// the registration grace passes.
+// decision that flipped mid-release would bring every pool's floor back and drop the hold. A lookup
+// that fails is recorded, so promotion stays held until a lookup succeeds or the registration grace
+// passes. Siblings are checked for opt-in and a gate before any lookup, so a sibling that rules the
+// rename out decides it even while another sibling's lookup fails.
 func (r *TemporalWorkerDeploymentReconciler) resolveRename(
 	ctx context.Context,
 	l logr.Logger,
@@ -206,6 +208,8 @@ func (r *TemporalWorkerDeploymentReconciler) resolveRename(
 			r.renames.setLookupFailed(twd.UID, target, false)
 			return
 		}
+	}
+	for _, s := range siblings {
 		sib, err := r.renameSourceFor(ctx, l, s, target)
 		if err != nil {
 			r.renames.setLookupFailed(twd.UID, target, true)
