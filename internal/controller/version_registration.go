@@ -19,7 +19,6 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -148,13 +147,23 @@ func (c *registrationCache) registers(twd types.UID, buildID, variant string) bo
 // promotionHeld reports whether twd's planner must not promote its target yet. It fails closed: an
 // opted-in TWD whose target still has to register is held until a registration pass for that build
 // has succeeded and cleared the hold, so a Temporal error or a controller restart never lets the
-// version through unchecked.
+// version through unchecked. A rename candidate whose source lookup failed is held until a lookup
+// succeeds or the registration grace passes.
 func (r *TemporalWorkerDeploymentReconciler) promotionHeld(twd *temporaliov1alpha1.TemporalWorkerDeployment) bool {
-	if !registrationApplies(twd) {
+	if r.renameLookupPending(twd) {
+		return true
+	}
+	if !r.registrationAppliesTo(twd) {
 		return false
 	}
 	e := r.registration.get(twd.UID)
 	return e == nil || e.buildID != twd.Status.TargetVersion.BuildID || e.holdPromotion
+}
+
+// registrationAppliesTo reports whether twd's target registers from the Current version or, after a
+// worker deployment name change, from the versions its TWDs ran under their previous names.
+func (r *TemporalWorkerDeploymentReconciler) registrationAppliesTo(twd *temporaliov1alpha1.TemporalWorkerDeployment) bool {
+	return registrationApplies(twd) || r.renameApplies(twd)
 }
 
 func registrationEnabled(twd *temporaliov1alpha1.TemporalWorkerDeployment) bool {
@@ -178,13 +187,14 @@ func declaredQueues(twd *temporaliov1alpha1.TemporalWorkerDeployment) map[string
 // target still has to register before it can be promoted. It records which pools it covers and
 // whether promotion must wait, for the ScaledObject reconcile and the planner of this reconcile.
 //
-// The queues and types come from the Current version, limited to the queues twd's spec declares, so
-// the target registers exactly what the current workers poll. A pool keeps today's warm worker when
-// the controller can't stand in for it: there is no Current version on this worker deployment (a
-// first version, or a workerDeploymentName change), the Current version doesn't hold the pool's
-// queue (a new pool), the queue has a type other than workflow or activity, or the Current version's
-// pool has workers up, where the new worker will have work and a cold start at promotion would cost
-// more than the worker.
+// The queues and types come from the Current version, or, after a worker deployment name change,
+// from the Current version each same-build TWD ran under its previous name, limited to the queues
+// each TWD's spec declares, so the target registers exactly what the current workers poll. A pool
+// keeps today's warm worker when the controller can't stand in for it: there is no Current version
+// on this worker deployment and no previous name to read one from (a brand-new worker deployment),
+// the Current version doesn't hold the pool's queue (a new pool), the queue has a type other than
+// workflow or activity, or the Current version's pool has workers up, where the new worker will have
+// work and a cold start at promotion would cost more than the worker.
 //
 // One pool per worker deployment always keeps its warm worker: the base pool of the canary TWD (see
 // isCanary). Promotion waits for its queues, which only that worker registers, so a build is never
@@ -200,8 +210,12 @@ func (r *TemporalWorkerDeploymentReconciler) registerTargetVersion(
 ) {
 	st := &twd.Status
 	target := st.TargetVersion
-	if !registrationApplies(twd) {
+	r.resolveRename(ctx, l, twd)
+	if !r.registrationAppliesTo(twd) {
 		r.registration.forget(twd.UID)
+		if !renameCandidate(twd) {
+			r.renames.forget(twd.UID)
+		}
 		return
 	}
 	l = l.WithValues("phase", "registration", "buildID", target.BuildID)
@@ -220,7 +234,7 @@ func (r *TemporalWorkerDeploymentReconciler) registerTargetVersion(
 		describe = r.describeVersionQueuesFromTemporal
 	}
 	wdn := k8s.ComputeWorkerDeploymentName(twd)
-	current, err := describe(ctx, twd, wdn, st.CurrentVersion.BuildID)
+	current, err := r.currentQueues(ctx, l, twd, describe)
 	if err != nil {
 		l.Info("could not read the Current version's task queues; retrying", "error", err.Error())
 		if prev == nil {
@@ -680,14 +694,18 @@ func onlyWorkflowAndActivity(qs []versionQueue) bool {
 	return true
 }
 
-// currentPoolBusy reports whether the Current version's Deployment for the pool has workers wanted.
-// It answers true when the Deployment can't be read, which keeps the pool's warm worker.
+// currentPoolBusy reports whether the Current version's Deployment for the pool, or after a worker
+// deployment name change the previous-name version's, has workers wanted. It answers true when the
+// Deployment can't be read, which keeps the pool's warm worker.
 func (r *TemporalWorkerDeploymentReconciler) currentPoolBusy(
 	ctx context.Context,
 	twd *temporaliov1alpha1.TemporalWorkerDeployment,
 	variant string,
 ) bool {
 	cv := twd.Status.CurrentVersion
+	if cv == nil {
+		return r.replicasWanted(ctx, r.renameRef(twd, variant))
+	}
 	ref := cv.Deployment
 	if variant != "" {
 		ref = nil
@@ -697,14 +715,7 @@ func (r *TemporalWorkerDeploymentReconciler) currentPoolBusy(
 			}
 		}
 	}
-	if ref == nil {
-		return true
-	}
-	var d appsv1.Deployment
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &d); err != nil {
-		return true
-	}
-	return d.Spec.Replicas == nil || *d.Spec.Replicas > 0
+	return r.replicasWanted(ctx, ref)
 }
 
 // expectedQueues are the task queues the target must hold before promotion: those twd declares, and
