@@ -160,9 +160,10 @@ func (r *TemporalWorkerDeploymentReconciler) renameLookupPending(twd *temporalio
 		time.Since(e.failedSince) < registrationGrace
 }
 
-// resolveRename decides whether twd's target registers from previous-name versions. Once true for a
-// build it stays true: a decision that flipped mid-release would bring every pool's floor back and
-// drop the hold. A lookup that fails is recorded, so promotion stays held until a lookup succeeds or
+// resolveRename decides whether twd's target registers from previous-name versions: it does when
+// every same-build TWD on the worker deployment opts in, has no rollout gate and has a previous-name
+// version. Once true for a build it stays true, also when a TWD joins the worker deployment later: a
+// decision that flipped mid-release would bring every pool's floor back and drop the hold. A lookup that fails is recorded, so promotion stays held until a lookup succeeds or
 // the registration grace passes.
 func (r *TemporalWorkerDeploymentReconciler) resolveRename(
 	ctx context.Context,
@@ -197,6 +198,14 @@ func (r *TemporalWorkerDeploymentReconciler) resolveRename(
 		return
 	}
 	for _, s := range siblings {
+		// A sibling that does not opt in, or has a rollout gate, promotes the shared version on its
+		// own checks, which wait for none of this TWD's queues.
+		if !registrationEnabled(s) || s.Spec.RolloutStrategy.Gate != nil {
+			l.Info("a TWD on this worker deployment does not opt in to registration or has a rollout gate; "+
+				"not registering from previous names", "sibling", s.Name)
+			r.renames.setLookupFailed(twd.UID, target, false)
+			return
+		}
 		sib, err := r.renameSourceFor(ctx, l, s, target)
 		if err != nil {
 			r.renames.setLookupFailed(twd.UID, target, true)

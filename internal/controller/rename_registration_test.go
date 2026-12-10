@@ -18,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	temporaliov1alpha1 "github.com/temporalio/temporal-worker-controller/api/v1alpha1"
 	"github.com/temporalio/temporal-worker-controller/internal/k8s"
+	"github.com/temporalio/temporal-worker-controller/internal/planner"
+	"github.com/temporalio/temporal-worker-controller/internal/temporal"
 	"go.temporal.io/api/serviceerror"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -663,4 +665,153 @@ func TestRenameRegistration_CurrentQueuesSkipsAGoneVersion(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.ElementsMatch(t, e.pairsOf("a", "c"), got)
+}
+
+// addRenameTWD creates a TWD on the shared name after the others decided, with base and od Deployments
+// of build "b1" recorded under "ns/<name>", whose record's Current build is "b1".
+func (e *renameEnv) addRenameTWD(t *testing.T, name string, optIn bool) *temporaliov1alpha1.TemporalWorkerDeployment {
+	t.Helper()
+	twd := renameTWD(name)
+	if !optIn {
+		delete(twd.Annotations, RegistrationAnnotation)
+	}
+	old := "ns/" + name
+	created := time.Now().Add(-time.Hour)
+	for _, obj := range []client.Object{twd,
+		oldDeployment(twd, "b1", old, "", 0, created),
+		oldDeployment(twd, "b1", old, "od", 0, created)} {
+		require.NoError(t, e.r.Create(context.Background(), obj))
+	}
+	twd.Status.TargetVersion.BuildID = "b2"
+	twd.Status.TargetVersion.Status = temporaliov1alpha1.VersionStatusNotRegistered
+	e.f.versions[versionKey(old, "b1")] = []versionQueue{{"q-" + name, wf}, {"q-" + name, act}, {"q-" + name + "-od", act}}
+	e.f.mu.Lock()
+	e.f.current[old] = "b1"
+	e.f.mu.Unlock()
+	e.twds = append(e.twds, twd)
+	return twd
+}
+
+// A sibling that does not opt in, or has a rollout gate, promotes the shared version on its own checks,
+// so no TWD on the worker deployment registers from previous names: every pool keeps its warm worker
+// and nothing holds promotion.
+func TestRenameRegistration_SiblingNotOptedInOrGatedDisablesRegistration(t *testing.T) {
+	for name, change := range map[string]func(*temporaliov1alpha1.TemporalWorkerDeployment){
+		"not opted in": func(b *temporaliov1alpha1.TemporalWorkerDeployment) {
+			delete(b.Annotations, RegistrationAnnotation)
+		},
+		"rollout gate": func(b *temporaliov1alpha1.TemporalWorkerDeployment) {
+			b.Spec.RolloutStrategy.Gate = &temporaliov1alpha1.GateWorkflowConfig{WorkflowType: "gate"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := renameFixture(t, "a", "b", "c")
+			b := e.twd("b")
+			var stored temporaliov1alpha1.TemporalWorkerDeployment
+			require.NoError(t, e.r.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "b"}, &stored))
+			change(&stored)
+			require.NoError(t, e.r.Update(context.Background(), &stored))
+			change(b)
+
+			e.register(t)
+
+			for _, twd := range e.twds {
+				assert.False(t, e.r.registrationAppliesTo(twd), twd.Name)
+				for _, variant := range []string{"", "od"} {
+					assert.False(t, e.r.registration.registers(twd.UID, "b2", variant), twd.Name)
+				}
+				assert.False(t, e.r.promotionHeld(twd), twd.Name)
+			}
+			assert.Empty(t, e.f.polls)
+		})
+	}
+}
+
+// A TWD that moves onto the shared name after the others decided never undoes their decision. One that
+// does not opt in keeps its own warm workers; one that opts in registers from its own previous name.
+func TestRenameRegistration_SiblingJoiningAfterTheDecision(t *testing.T) {
+	t.Run("does not opt in", func(t *testing.T) {
+		e := renameFixture(t, "a", "b")
+		e.f.workerBuild = ""
+		e.register(t)
+		for _, twd := range e.twds {
+			require.True(t, e.r.registrationAppliesTo(twd), twd.Name)
+		}
+
+		c := e.addRenameTWD(t, "c", false)
+		e.register(t)
+
+		for _, n := range []string{"a", "b"} {
+			twd := e.twd(n)
+			assert.True(t, e.r.registrationAppliesTo(twd), n)
+			assert.True(t, e.r.registration.registers(twd.UID, "b2", "od"), n)
+			assert.True(t, e.r.promotionHeld(twd), "the canary has not polled: "+n)
+		}
+		assert.False(t, e.r.registrationAppliesTo(c))
+		for _, variant := range []string{"", "od"} {
+			assert.False(t, e.r.registration.registers(c.UID, "b2", variant), "c keeps its warm workers")
+		}
+		assert.NotContains(t, e.f.polls, versionQueue{"q-c-od", act})
+	})
+	t.Run("opts in", func(t *testing.T) {
+		e := renameFixture(t, "a", "b")
+		e.f.workerBuild = ""
+		e.register(t)
+
+		c := e.addRenameTWD(t, "c", true)
+		e.register(t)
+
+		for _, twd := range e.twds {
+			assert.True(t, e.r.registrationAppliesTo(twd), twd.Name)
+			assert.True(t, e.r.registration.registers(twd.UID, "b2", "od"), twd.Name)
+		}
+		assert.True(t, e.r.registration.registers(c.UID, "b2", ""), "a stays the canary, so c's base registers")
+		assert.Subset(t, e.f.polls, e.pairsOf("c"))
+	})
+}
+
+// A release onto a new shared name goes from registration to promotion with no Current version: the
+// planner holds every TWD until the canary's worker polls, then the canary promotes, and a TWD whose base
+// started at zero follows once the shared version is Current.
+func TestRenameRegistration_RegistersThroughToPromotionWithoutCurrent(t *testing.T) {
+	e := renameFixture(t, "a", "b")
+	e.f.workerBuild = ""
+	e.register(t)
+	a, b := e.twd("a"), e.twd("b")
+	bases := map[string]*appsv1.Deployment{"a": nil, "b": startedAtZeroBase(0)}
+
+	plan := func(twd *temporaliov1alpha1.TemporalWorkerDeployment) *planner.VersionConfig {
+		t.Helper()
+		st := twd.Status.DeepCopy()
+		st.TargetVersion.Status = temporaliov1alpha1.VersionStatusInactive
+		st.TargetVersion.HealthySince = &metav1.Time{Time: time.Now().Add(-time.Minute)}
+		config := &planner.Config{
+			RolloutStrategy: temporaliov1alpha1.RolloutStrategy{Strategy: temporaliov1alpha1.UpdateAllAtOnce},
+			HoldPromotion:   e.r.holdPromotion(twd, bases[twd.Name]),
+		}
+		state := &temporal.TemporalWorkerState{Versions: map[string]*temporal.VersionInfo{"b2": {}}}
+		p, err := planner.GeneratePlan(logr.Discard(), &k8s.DeploymentState{}, st, &twd.Spec, state,
+			temporaliov1alpha1.TemporalConnectionSpec{}, config, sharedName, 0, nil, false, nil, twd.Name, twd.UID)
+		require.NoError(t, err)
+		return p.VersionConfig
+	}
+
+	assert.Nil(t, plan(a), "the canary's worker has not polled")
+	assert.Nil(t, plan(b), "the canary's worker has not polled")
+
+	e.f.workerBuild = "b2"
+	key := versionKey(sharedName, "b2")
+	e.f.versions[key] = append(e.f.versions[key], versionQueue{"q-a", wf}, versionQueue{"q-a", act})
+	e.register(t)
+
+	vc := plan(a)
+	require.NotNil(t, vc, "the canary promotes once its worker registered its base queue")
+	assert.True(t, vc.SetCurrent)
+	assert.Equal(t, "b2", vc.BuildID)
+	assert.Nil(t, plan(b), "b's base started at zero and has no worker of its own")
+
+	b.Status.CurrentVersion = &temporaliov1alpha1.CurrentWorkerDeploymentVersion{
+		BaseWorkerDeploymentVersion: temporaliov1alpha1.BaseWorkerDeploymentVersion{BuildID: "b2",
+			Status: temporaliov1alpha1.VersionStatusCurrent}}
+	assert.False(t, e.r.holdPromotion(b, bases["b"]), "the shared version is Current for b too")
 }
